@@ -17,14 +17,16 @@
 //     only as far as its own standard error warrants, and faded a little
 //     every day — no launch holds its opening pace for a month. The
 //     forecast is the sum of the next thirty days at that fading rate.
-//   * Momentum. The last seven days against the first seven. A game
-//     still speeding up is likely to keep going; one already slowing
-//     down rarely turns around.
+//   * Momentum. The last seven clean days against the first seven clean
+//     days. A game still speeding up is likely to keep going; one
+//     already slowing down rarely turns around. Momentum is read off
+//     the cleaned days, the same days the level and the trend use, so
+//     a spike day cannot inflate or deflate it.
 //   * Staying power. The share of visits that became favorites, and the
 //     average session length. In the practice weeks, games with almost
 //     no favorites almost never break out, while long sessions with high
 //     favorites are the ones that keep climbing.
-//   * Age. A game with four days of history or less has barely shown
+//   * Age. A game with four days of history or fewer has barely shown
 //     anything, so its forecast is discounted hard. A game older than
 //     two months never broke out in any practice week, so it is left
 //     out entirely.
@@ -34,8 +36,10 @@
 // what kind of week this is: viral weeks break many games out, quiet
 // weeks only two or three, and a week where nothing broke out drifts
 // down with weak games throughout — there the answer is the empty
-// list, because any pick in such a week scores zero. The list is
-// capped by the kind of week, since a pick past the number of
+// list, because any pick in such a week scores zero. The established
+// trend is read off the established games' cleaned days too, so one
+// big game's spike day cannot tilt the week's classification. The list
+// is capped by the kind of week, since a pick past the number of
 // breakouts only grows the denominator the score is divided by.
 //
 // The entry takes no arguments and uses no network, no randomness and
@@ -151,9 +155,10 @@ function logTrend(samples: Sample[]): { slope: number; error: number } {
 }
 
 // Projected visits over the next month, as a multiple of what the game
-// still needs to reach 100,000.
-function breakoutMultiple(game: Game): number {
-  const { samples, liveDays } = cleanedSeries(game);
+// still needs to reach 100,000: the median of the last three clean days
+// as the starting level, grown at the trend (trusted only as far as its
+// own standard error warrants) and faded a little every day.
+function forecastMultiple(game: Game, samples: Sample[]): number {
   const level = median(samples.slice(-3).map((s) => s.v));
   const { slope, error } = logTrend(samples);
   const trusted = Math.max(0, clampNum(slope, -0.05, 0.3) - 0.5 * error);
@@ -171,33 +176,53 @@ function breakoutMultiple(game: Game): number {
     growth *= 0.98; // growth fades a little each day
   }
   const need = (BREAKOUT_TOTAL - game.visits) / FORECAST_DAYS;
-  let multiple = projected / (need * FORECAST_DAYS);
+  return projected / (need * FORECAST_DAYS);
+}
 
-  // Momentum: the last week against the first week. Speeding up helps,
-  // slowing down hurts, and the effect is capped either way.
-  const live = game.daily_visits.slice(game.daily_visits.length - liveDays);
-  const lastWeek = live.slice(-7).reduce((a, b) => a + b, 0);
-  const firstWeek = live.slice(0, 7).reduce((a, b) => a + b, 0);
+// Momentum: the last seven clean days against the first seven clean
+// days. Speeding up helps, slowing down hurts, and the effect is
+// capped either way.
+function momentumFactor(samples: Sample[]): number {
+  const vals = samples.map((s) => s.v);
+  const lastWeek = vals.slice(-7).reduce((a, b) => a + b, 0);
+  const firstWeek = vals.slice(0, 7).reduce((a, b) => a + b, 0);
   const ratio = firstWeek > 0 ? lastWeek / firstWeek : 1;
-  const momentum =
+  return (
     0.85 +
     0.35 * clampNum((ratio - 1) / 2, 0, 1) -
-    (ratio < 1 ? 0.3 * (1 - ratio) : 0);
+    (ratio < 1 ? 0.3 * (1 - ratio) : 0)
+  );
+}
 
-  // Staying power: favorites per visit and session length. Both are
-  // strong in the practice data, so both move the forecast a lot.
+// Staying power: favorites per visit and session length. Both are
+// strong in the practice data, so both move the forecast a lot.
+function stayingPowerFactor(game: Game): number {
   const favShare = game.favorites / Math.max(1, game.visits);
   const favFactor = 0.8 + 0.3 * Math.min(1, favShare / 0.09);
   const sessionFactor = 0.6 + 0.8 * Math.min(1, game.avg_session_min / 20);
+  return favFactor * sessionFactor;
+}
 
-  multiple *= momentum * favFactor * sessionFactor;
-
-  // Four days of history or fewer is barely a signal: discount hard.
+// A game's forecast multiple: projection times momentum times staying
+// power, with a hard discount for four days of history or fewer.
+function breakoutMultiple(game: Game): number {
+  const { samples, liveDays } = cleanedSeries(game);
+  let multiple = forecastMultiple(game, samples);
+  multiple *= momentumFactor(samples) * stayingPowerFactor(game);
   if (liveDays <= 4) multiple *= 0.35;
   return multiple;
 }
 
 type WeekType = 'viral' | 'normal' | 'quiet' | 'none';
+
+// Week-classification thresholds, tuned on the practice weeks: the
+// established trend separates viral (>= 0.015) from the rest, and a
+// week is a no-breakout week only when the platform drifts down
+// (< 1.08) while the established trend is clearly negative (< -0.015).
+const NONE_DRIFT_MAX = 1.08;
+const NONE_TREND_MAX = -0.015;
+const VIRAL_TREND_MIN = 0.015;
+const NORMAL_DRIFT_MIN = 1.28;
 
 // Read the kind of week off the whole snapshot: how the platform's total
 // daily visits drifted over the two weeks, and the median trend of the
@@ -211,17 +236,24 @@ function weekType(games: Game[]): WeekType {
       totals[i] += v;
     });
   }
+  // A snapshot with no visits anywhere is a week where nothing broke
+  // out by definition; say so directly instead of letting the drift
+  // arithmetic land on 'normal' by accident. (No game can score here
+  // anyway: every forecast multiple is zero.)
+  if (totals.every((t) => t === 0)) return 'none';
   const drift =
     ((totals[11] + totals[12] + totals[13]) / 3) /
     Math.max(1, (totals[0] + totals[1] + totals[2]) / 3);
   const big = games.filter((g) => g.visits >= ELIGIBLE_BELOW);
-  const slopes = big.map(
-    (g) => logTrend(g.daily_visits.map((v, t) => ({ t, v }))).slope,
-  );
-  const bigTrend = median(slopes);
-  if (drift < 1.08 && bigTrend < -0.015) return 'none';
-  if (bigTrend >= 0.015) return 'viral';
-  if (drift >= 1.28 || bigTrend >= 0) return 'normal';
+  // Trend off the established games' cleaned days, as for the games
+  // themselves: a single spike day in one big game should not tilt
+  // the week's classification. With no established games at all there
+  // is no trend to read, so it is zero and the drift decides alone.
+  const slopes = big.map((g) => logTrend(cleanedSeries(g).samples).slope);
+  const bigTrend = big.length > 0 ? median(slopes) : 0;
+  if (drift < NONE_DRIFT_MAX && bigTrend < NONE_TREND_MAX) return 'none';
+  if (bigTrend >= VIRAL_TREND_MIN) return 'viral';
+  if (drift >= NORMAL_DRIFT_MIN || bigTrend >= 0) return 'normal';
   return 'quiet';
 }
 
