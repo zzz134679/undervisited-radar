@@ -1,30 +1,44 @@
-// Undervisited Radar: rank the games most likely to pass 100,000 visits in the
-// 30 days after the snapshot.
+// Undervisited Radar: rank the games most likely to pass 100,000 visits in
+// the 30 days after the snapshot.
 //
-// How it works, in brief:
-//  - A game can only break out if its visits are under 25,000, and it needs
-//    (100,000 - visits) / 30 more visits a day, on average, over the next
-//    month. So every game is scored by a projection: how many visits will it
-//    collect in the next 30 days, compared with how many it needs?
-//  - The projection starts from the game's current daily level (the median
-//    of its last three live days) and grows it at the game's own trend: a
-//    log-linear fit over its daily visits. One-day spikes are removed first,
-//    together with the few days their tail inflates, because a spike that
-//    fades is the classic false positive here.
-//  - The trend is shrunk towards zero by its own standard error, so a
-//    four-day launch with a steep-looking slope is not trusted the way a
-//    fourteen-day steady climb is. Staying power (favorites per visit and
-//    session length) nudges the score, and games released over 100 days ago
-//    never break out in the practice data, so they are left out.
-//  - The whole platform's drift tells us the kind of week: in a week where
-//    nothing broke out the platform drifts down and even the best games look
-//    weak, so the answer is the empty list. Otherwise the list holds the
-//    games whose projection clears a bar that depends on the kind of week:
-//    viral weeks have many breakouts, quiet weeks only a few.
+// The ranking is a forecast, not a popularity contest. For each eligible
+// game (under 25,000 visits) we project its next 30 days from what the
+// snapshot shows, and compare that projection with the visits it still
+// needs:
+//
+//  - Starting level: the median of its last three usable days. A single
+//    day's spike is stripped out first, together with the days its fading
+//    tail inflates, because a spike that fades is the classic false
+//    positive here.
+//  - Growth: a log-linear fit over the usable days, trusted only as far
+//    as its own standard error allows, and faded a little each day, since
+//    no launch keeps its opening pace for a month. The projection is the
+//    sum of the next 30 days at that fading rate.
+//  - Momentum: how the last seven days compare with the first seven.
+//    Games still speeding up keep growing; games already slowing down
+//    rarely turn around.
+//  - Staying power: the share of visits that became favorites, and the
+//    session length. The simulation's own notes say staying power shows
+//    in exactly these two numbers, and the practice data agrees: games
+//    under 2% favorites almost never break out, while long sessions with
+//    high favorites are the ones that keep climbing. Both are weighted
+//    much more strongly than a first draft would.
+//  - Age: a game released four days ago or less has barely shown anything,
+//    so its projection is discounted hard; a game older than two months
+//    never broke out in any practice week, so it is left out entirely.
+//
+// The week itself matters. The platform's drift and the trend of the
+// established games tell us the kind of week: a viral week breaks many
+// games out, a quiet week only two or three, and a week where nothing
+// broke out drifts down with weak games throughout, so the answer is the
+// empty list (any pick in such a week scores zero). The list is capped by
+// the kind of week, because a pick past the number of breakouts only
+// grows the denominator the score is divided by.
 //
 // The entry reads every `<id>.in` file in the input directory and writes
-// `<id>.out` for it in the output directory. It takes no arguments and uses
-// no network, no randomness and no clock, so two runs write identical bytes.
+// `<id>.out` for it in the output directory. It takes no arguments and
+// uses no network, no randomness and no clock, so two runs write
+// identical bytes.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -32,21 +46,15 @@ import { join } from 'node:path';
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const ELIGIBLE_VISITS = 25000;
-const BREAKOUT_VISITS = 100000;
-const FORECAST_DAYS = 30;
-const MAX_PICKS = 10;
+const VISITS_CAP = 25000;
+const BREAKOUT_AT = 100000;
+const HORIZON_DAYS = 30;
+const MAX_AGE_DAYS = 61;
 
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)];
-}
-
-function mean(values: number[]): number {
-  if (values.length === 0) return 0;
-  return values.reduce((a, b) => a + b, 0) / values.length;
-}
+// How many picks a week of each kind is worth naming, and the weakest
+// projection that may be named in it.
+const PICK_LIMIT = { viral: 10, normal: 5, quiet: 3 } as const;
+const PICK_BAR = { viral: 0.7, normal: 0.8, quiet: 1.0 } as const;
 
 type Game = {
   id: string;
@@ -57,175 +65,188 @@ type Game = {
   daily_visits: number[];
 };
 
-// The days a game has actually been live, with one-day spikes and the days
-// their fading tail inflates marked as unusable for the trend.
-function cleanDays(game: Game): { day: number; visits: number }[] {
+type DayPoint = { day: number; visits: number };
+
+function middle(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function average(values: number[]): number {
+  if (values.length === 0) return 0;
+  return values.reduce((a, b) => a + b, 0) / values.length;
+}
+
+function clamp(value: number, low: number, high: number): number {
+  return Math.max(low, Math.min(high, value));
+}
+
+// The days a game has actually been live, with spike days and their
+// fading tails taken out.
+function usableDays(game: Game): DayPoint[] {
   const daily = game.daily_visits;
   const liveCount = Math.min(daily.length, Math.max(1, game.days_since_release));
   const live = daily.slice(daily.length - liveCount);
-  const unusable = new Array<boolean>(live.length).fill(false);
+  const spoiled = new Array<boolean>(live.length).fill(false);
   for (let i = 0; i < live.length; i++) {
     const before = live.slice(Math.max(0, i - 3), i);
     const after = live.slice(i + 1, Math.min(live.length, i + 4));
-    const beforeMed = before.length > 0 ? median(before) : null;
-    const afterMed = after.length > 0 ? median(after) : null;
+    const beforeMiddle = before.length > 0 ? middle(before) : null;
+    const afterMiddle = after.length > 0 ? middle(after) : null;
     const nearby =
-      beforeMed !== null && afterMed !== null
-        ? Math.min(beforeMed, afterMed)
-        : (beforeMed ?? afterMed ?? 0);
+      beforeMiddle !== null && afterMiddle !== null
+        ? Math.min(beforeMiddle, afterMiddle)
+        : (beforeMiddle ?? afterMiddle ?? 0);
     if (live[i] > 3 * Math.max(1, nearby) && live[i] > 200) {
-      // A spike: ignore it and the days after it until visits fall back
-      // under twice the level the game had before the spike.
-      const base = beforeMed !== null ? beforeMed : afterMed;
+      const base = beforeMiddle !== null ? beforeMiddle : afterMiddle;
       for (let j = i; j < live.length; j++) {
         if (j > i && live[j] < 2 * Math.max(1, base)) break;
-        unusable[j] = true;
+        spoiled[j] = true;
       }
     }
   }
-  const clean: { day: number; visits: number }[] = [];
+  const kept: DayPoint[] = [];
   for (let i = 0; i < live.length; i++) {
-    if (!unusable[i]) clean.push({ day: i, visits: live[i] });
+    if (!spoiled[i]) kept.push({ day: i, visits: live[i] });
   }
-  // Too little left to fit a trend on: fall back to the raw days.
-  if (clean.length < 3) return live.map((visits, day) => ({ day, visits }));
-  return clean;
+  // Too little left to learn from: fall back to the raw days.
+  if (kept.length < 3) return live.map((visits, day) => ({ day, visits }));
+  return kept;
 }
 
-type Features = {
-  level: number;
-  slope: number;
-  slopeSe: number;
-  cleanDays: number;
-  liveDays: number;
-  favRatio: number;
-  sessionMin: number;
-};
-
-function featuresOf(game: Game): Features {
-  const clean = cleanDays(game);
-  const level = median(clean.slice(-3).map((p) => p.visits));
-  let slope = 0;
-  let slopeSe = 0.2;
-  if (clean.length >= 4) {
-    const xs = clean.map((p) => p.day);
-    const ys = clean.map((p) => Math.log(p.visits + 1));
-    const meanX = mean(xs);
-    const meanY = mean(ys);
-    let num = 0;
-    let den = 0;
-    for (let k = 0; k < xs.length; k++) {
-      num += (xs[k] - meanX) * (ys[k] - meanY);
-      den += (xs[k] - meanX) ** 2;
-    }
-    slope = den > 0 ? num / den : 0;
-    let residual = 0;
-    for (let k = 0; k < xs.length; k++) {
-      const r = ys[k] - (meanY + slope * (xs[k] - meanX));
-      residual += r * r;
-    }
-    const variance = residual / Math.max(1, xs.length - 2);
-    slopeSe = den > 0 ? Math.sqrt(variance / den) : 0.2;
+// A game's trend: the slope of log visits over its usable days, and how
+// precisely that slope is known.
+function trend(days: DayPoint[]): { slope: number; slopeError: number } {
+  if (days.length < 4) return { slope: 0, slopeError: 0.2 };
+  const xs = days.map((p) => p.day);
+  const ys = days.map((p) => Math.log(p.visits + 1));
+  const meanX = average(xs);
+  const meanY = average(ys);
+  let numerator = 0;
+  let denominator = 0;
+  for (let k = 0; k < xs.length; k++) {
+    numerator += (xs[k] - meanX) * (ys[k] - meanY);
+    denominator += (xs[k] - meanX) ** 2;
   }
-  slope = Math.max(-0.05, Math.min(0.3, slope));
-  return {
-    level,
-    slope,
-    slopeSe,
-    cleanDays: clean.length,
-    liveDays: Math.min(game.daily_visits.length, Math.max(1, game.days_since_release)),
-    favRatio: game.favorites / Math.max(1, game.visits),
-    sessionMin: game.avg_session_min,
-  };
+  const slope = denominator > 0 ? numerator / denominator : 0;
+  let squaredResidual = 0;
+  for (let k = 0; k < xs.length; k++) {
+    const residual = ys[k] - (meanY + slope * (xs[k] - meanX));
+    squaredResidual += residual * residual;
+  }
+  const variance = squaredResidual / Math.max(1, xs.length - 2);
+  const slopeError = denominator > 0 ? Math.sqrt(variance / denominator) : 0.2;
+  return { slope, slopeError };
 }
 
-// Projected visits over the next 30 days, as a multiple of what the game
+// Projected visits over the next month, as a multiple of what the game
 // still needs to reach 100,000.
-function projectedRatio(game: Game): number {
-  const f = featuresOf(game);
-  const needPerDay = (BREAKOUT_VISITS - game.visits) / FORECAST_DAYS;
-  // Trust the trend only as far as its own standard error allows, and
-  // shrink it a little more the fewer clean days support it.
-  const trustedSlope = Math.max(0, f.slope - 0.5 * f.slopeSe);
-  let growth = trustedSlope * (f.cleanDays / (f.cleanDays + 2));
-  growth = Math.max(-0.05, Math.min(0.25, growth));
-  let total = 0;
-  let today = f.level;
-  let todayGrowth = growth;
-  for (let t = 0; t < FORECAST_DAYS; t++) {
-    total += today;
-    today *= 1 + todayGrowth;
-    todayGrowth *= 0.98; // growth fades a little each day
+function forecastMultiple(game: Game): number {
+  const days = usableDays(game);
+  const liveDays = Math.min(
+    game.daily_visits.length,
+    Math.max(1, game.days_since_release),
+  );
+  const level = middle(days.slice(-3).map((p) => p.visits));
+  const { slope, slopeError } = trend(days);
+  const trustedSlope = Math.max(0, clamp(slope, -0.05, 0.3) - 0.5 * slopeError);
+  let growth = clamp(
+    trustedSlope * (days.length / (days.length + 2)),
+    -0.05,
+    0.25,
+  );
+  let projected = 0;
+  let today = level;
+  let todaysGrowth = growth;
+  for (let t = 0; t < HORIZON_DAYS; t++) {
+    projected += today;
+    today *= 1 + todaysGrowth;
+    todaysGrowth *= 0.98; // growth fades a little each day
   }
-  let ratio = total / (needPerDay * FORECAST_DAYS);
-  // Staying power: games whose visits turn into favorites, and that hold
-  // players for longer sessions, keep growing longer.
-  ratio *=
-    (0.8 + 0.3 * Math.min(1, f.favRatio / 0.09)) *
-    (0.85 + 0.3 * Math.min(1, f.sessionMin / 20));
-  // A game with four days of history or fewer has barely shown anything:
-  // its steep slope is mostly noise.
-  if (f.liveDays <= 4) ratio *= 0.35;
-  return ratio;
+  const needPerDay = (BREAKOUT_AT - game.visits) / HORIZON_DAYS;
+  let multiple = projected / (needPerDay * HORIZON_DAYS);
+
+  // Momentum: the last week against the first week. Speeding up helps,
+  // slowing down hurts, and the effect is capped either way.
+  const raw = game.daily_visits.slice(game.daily_visits.length - liveDays);
+  const lastWeek = raw.slice(-7).reduce((a, b) => a + b, 0);
+  const firstWeek = raw.slice(0, 7).reduce((a, b) => a + b, 0);
+  const weekRatio = firstWeek > 0 ? lastWeek / firstWeek : 1;
+  const momentum =
+    0.85 +
+    0.35 * clamp((weekRatio - 1) / 2, 0, 1) -
+    (weekRatio < 1 ? 0.3 * (1 - weekRatio) : 0);
+
+  // Staying power: favorites per visit and session length. Both are
+  // strong in the practice data, so both move the forecast a lot.
+  const favoriteShare = game.favorites / Math.max(1, game.visits);
+  const favoriteFactor = 0.8 + 0.3 * Math.min(1, favoriteShare / 0.09);
+  const sessionFactor =
+    0.6 + 0.8 * Math.min(1, game.avg_session_min / 20);
+
+  multiple *= momentum * favoriteFactor * sessionFactor;
+
+  // Four days of history or fewer is barely a signal: discount hard.
+  if (liveDays <= 4) multiple *= 0.35;
+  return multiple;
 }
 
-// The platform's drift over the snapshot's two weeks, from every game's
-// daily visits, and the median trend of the established games.
-function weekDrift(games: Game[]): { platformRatio: number; establishedSlope: number } {
+type WeekKind = 'viral' | 'normal' | 'quiet' | 'none';
+
+// Read the kind of week off the whole snapshot: how the platform's total
+// daily visits drifted over the two weeks, and the median trend of the
+// established games (25,000 visits or more). The established trend is
+// the sharper of the two: viral weeks lift it well clear of zero, quiet
+// weeks leave it near zero, and no-breakout weeks push it down.
+function classifyWeek(games: Game[]): WeekKind {
   const totals = new Array<number>(14).fill(0);
   for (const game of games) {
     game.daily_visits.forEach((v, i) => {
       totals[i] += v;
     });
   }
-  const platformRatio =
+  const platformDrift =
     (totals[11] + totals[12] + totals[13]) / 3 /
     Math.max(1, (totals[0] + totals[1] + totals[2]) / 3);
-  const established = games.filter((g) => g.visits >= ELIGIBLE_VISITS);
-  const slopes = established.map((g) => {
-    const xs = g.daily_visits.map((_, i) => i);
-    const ys = g.daily_visits.map((v) => Math.log(v + 1));
-    const meanX = mean(xs);
-    const meanY = mean(ys);
-    let num = 0;
-    let den = 0;
-    for (let k = 0; k < xs.length; k++) {
-      num += (xs[k] - meanX) * (ys[k] - meanY);
-      den += (xs[k] - meanX) ** 2;
-    }
-    return den > 0 ? num / den : 0;
-  });
-  return { platformRatio, establishedSlope: median(slopes) };
+  const established = games.filter((g) => g.visits >= VISITS_CAP);
+  const establishedSlopes = established.map((g) => trend(
+    g.daily_visits.map((visits, day) => ({ day, visits })),
+  ).slope);
+  const establishedTrend = middle(establishedSlopes);
+  if (platformDrift < 1.08 && establishedTrend < -0.015) return 'none';
+  if (establishedTrend >= 0.015) return 'viral';
+  if (platformDrift >= 1.28 || establishedTrend >= 0) return 'normal';
+  return 'quiet';
 }
 
 function rank(snapshot: { games: Game[] }): string[] {
   const games = snapshot.games ?? [];
-  const drift = weekDrift(games);
-  // A week where nothing broke out is slower and weaker still: the whole
-  // platform drifts down. Any pick in such a week scores zero, so pick none.
-  if (drift.platformRatio < 1.08 && drift.establishedSlope < -0.015) return [];
+  const kind = classifyWeek(games);
+  // A week where nothing broke out: any pick scores zero, so pick none.
+  if (kind === 'none') return [];
 
   const eligible = games.filter(
-    (g) => g.visits < ELIGIBLE_VISITS && g.days_since_release < 100,
+    (g) => g.visits < VISITS_CAP && g.days_since_release < MAX_AGE_DAYS,
   );
-  const scored = eligible
-    .map((g) => ({ id: g.id, score: projectedRatio(g) }))
+  const ranked = eligible
+    .map((g) => ({ id: g.id, score: forecastMultiple(g) }))
     .sort((a, b) => b.score - a.score);
 
-  // Viral weeks break many games out, so the bar is lower and the list
-  // longer; quiet weeks break only two or three out, so only the strongest
-  // few are worth naming.
-  const bar =
-    drift.platformRatio >= 1.45 ? 0.7 : drift.platformRatio >= 1.28 ? 0.8 : 1.0;
-  let picks = scored
-    .filter((s) => s.score >= bar)
-    .slice(0, MAX_PICKS)
+  let picks = ranked
+    .filter((s) => s.score >= PICK_BAR[kind])
+    .slice(0, PICK_LIMIT[kind])
     .map((s) => s.id);
 
   // A snapshot with almost nothing eligible: take the single best shot if
   // it looks at all like a breakout.
-  if (picks.length === 0 && eligible.length <= 3 && scored.length > 0 && scored[0].score >= 0.4) {
-    picks = [scored[0].id];
+  if (
+    picks.length === 0 &&
+    eligible.length <= 3 &&
+    ranked.length > 0 &&
+    ranked[0].score >= 0.4
+  ) {
+    picks = [ranked[0].id];
   }
   return picks;
 }
@@ -242,8 +263,8 @@ function main(): void {
       const snapshot = JSON.parse(readFileSync(join(INPUT_DIR, file), 'utf8'));
       picks = rank(snapshot);
     } catch {
-      // A snapshot we cannot read cannot be ranked; an empty list at least
-      // stays a valid answer.
+      // A snapshot we cannot read cannot be ranked; an empty list at
+      // least stays a valid answer.
       picks = [];
     }
     writeFileSync(outFile, JSON.stringify({ ranked: picks }));
